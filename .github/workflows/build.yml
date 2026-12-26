@@ -116,6 +116,10 @@ jobs:
               // Pick the earphone mic if there is one. Returns its name for the screen.
               String useEarphones(MediaRecorder r) {
                   AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  if (Build.MANUFACTURER.equalsIgnoreCase("Oculus") || Build.MANUFACTURER.equalsIgnoreCase("Meta")) {
+                      r.setAudioSource(MediaRecorder.AudioSource.MIC);
+                      return "QUEST MIC";
+                  }
                   for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
                       int type = d.getType();
                       if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_USB_HEADSET) {

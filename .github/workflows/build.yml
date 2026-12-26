@@ -113,11 +113,14 @@ jobs:
                   if (backup != null) backup.stop();
               }
 
+              boolean isQuest() {
+                  return Build.MANUFACTURER.equalsIgnoreCase("Oculus") || Build.MANUFACTURER.equalsIgnoreCase("Meta");
+              }
+
               // Pick the earphone mic if there is one. Returns its name for the screen.
               String useEarphones(MediaRecorder r) {
                   AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-                  if (Build.MANUFACTURER.equalsIgnoreCase("Oculus") || Build.MANUFACTURER.equalsIgnoreCase("Meta")) {
-                      r.setAudioSource(MediaRecorder.AudioSource.MIC);
+                  if (isQuest()) {
                       return "QUEST MIC";
                   }
                   for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
@@ -148,7 +151,8 @@ jobs:
                           if (recorder == null) {
                               turn++;
                               recorder = new MediaRecorder();
-                              recorder.setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION);
+                              recorder.setAudioSource(isQuest() ? MediaRecorder.AudioSource.MIC
+                                      : MediaRecorder.AudioSource.VOICE_COMMUNICATION);
                               recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
                               recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                               recorder.setOutputFile(file.getPath());

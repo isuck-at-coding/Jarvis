@@ -33,6 +33,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
               <application android:label="Jarvis" android:allowBackup="false">
                   <activity android:name=".MainActivity" android:exported="true"
@@ -54,10 +55,14 @@ jobs:
           import android.content.Intent;
           import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioManager;
           import android.media.MediaPlayer;
           import android.media.MediaRecorder;
           import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
           import java.io.*;
@@ -75,11 +80,14 @@ jobs:
               MediaRecorder recorder;
               volatile MediaPlayer player;
               volatile int turn;
+              TextToSpeech backup;
+              boolean warned;
               final JSONArray history = new JSONArray();
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+                  backup = new TextToSpeech(this, status -> {});
                   web = new WebView(this);
                   web.getSettings().setJavaScriptEnabled(true);
                   web.addJavascriptInterface(this, "app");
@@ -102,6 +110,31 @@ jobs:
 
               @JavascriptInterface public void hush() {
                   turn++;
+                  if (backup != null) backup.stop();
+              }
+
+              // Pick the earphone mic if there is one. Returns its name for the screen.
+              String useEarphones(MediaRecorder r) {
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                      int type = d.getType();
+                      if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                          r.setPreferredDevice(d);
+                          return "EARPHONE MIC";
+                      }
+                  }
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                          int type = d.getType();
+                          if ((type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                                  && am.setCommunicationDevice(d)) return "BLUETOOTH MIC";
+                      }
+                  }
+                  return "DEVICE MIC";
+              }
+
+              void releaseEarphones() {
+                  if (Build.VERSION.SDK_INT >= 31) ((AudioManager) getSystemService(AUDIO_SERVICE)).clearCommunicationDevice();
               }
 
               @JavascriptInterface public void mic() {
@@ -111,23 +144,26 @@ jobs:
                           if (recorder == null) {
                               turn++;
                               recorder = new MediaRecorder();
-                              recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                              recorder.setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION);
                               recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
                               recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                               recorder.setOutputFile(file.getPath());
+                              String micName = useEarphones(recorder);
                               recorder.prepare();
                               recorder.start();
-                              js("listening", "1");
+                              js("listening", micName);
                           } else {
                               recorder.stop();
                               recorder.release();
                               recorder = null;
+                              releaseEarphones();
                               js("listening", "");
                               new Thread(() -> transcribe(file)).start();
                           }
                       } catch (Exception e) {
                           if (recorder != null) recorder.release();
                           recorder = null;
+                          releaseEarphones();
                           js("listening", "");
                           js("jarvis", "Microphone problem, sir. Check the app's microphone permission.");
                       }
@@ -265,7 +301,11 @@ jobs:
                           file.delete();
                       }
                   } catch (Exception e) {
-                      // the reply is still on screen if the voice fails
+                      if (mine != turn) return;
+                      if (!warned) js("jarvis", "Groq voice failed (" + e.getMessage() + "). Using your phone's voice, sir.");
+                      warned = true;
+                      backup.setLanguage(java.util.Locale.UK);
+                      backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
                   }
               }
           }
@@ -304,7 +344,7 @@ jobs:
           function add(text,who){const p=document.createElement('p');p.className=who||'';p.textContent=text;$('log').appendChild(p);$('log').scrollTop=1e9}
           function you(t){add(t,'you')}
           function jarvis(t){add(t)}
-          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?'LISTENING - TAP TO SEND':'TAP TO TALK'}
+          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?on+' - TAP TO SEND':'TAP TO TALK'}
           function saveKey(){const k=$('key').value.trim();if(!k)return;app.setKey(k);$('key').value='';$('keyrow').style.display='none';add('Key saved, sir.')}
           if(app.hasKey())$('keyrow').style.display='none';
           document.querySelector('form').onsubmit=e=>{e.preventDefault();const t=$('q').value.trim();if(!t)return;$('q').value='';you(t);app.send(t)};

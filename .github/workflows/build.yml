@@ -82,12 +82,18 @@ jobs:
               volatile int turn;
               TextToSpeech backup;
               boolean warned;
+              volatile boolean voiceReady;
               final JSONArray history = new JSONArray();
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  backup = new TextToSpeech(this, status -> {});
+                  backup = new TextToSpeech(this, status -> {
+                      if (status != TextToSpeech.SUCCESS) return;
+                      backup.setLanguage(java.util.Locale.UK);
+                      voiceReady = true;
+                      if (!isQuest()) backup.speak("Online, sir.", TextToSpeech.QUEUE_FLUSH, null, "hello");
+                  });
                   web = new WebView(this);
                   web.getSettings().setJavaScriptEnabled(true);
                   web.addJavascriptInterface(this, "app");
@@ -113,69 +119,88 @@ jobs:
                   if (backup != null) backup.stop();
               }
 
-              boolean isQuest() {
-                  return Build.MANUFACTURER.equalsIgnoreCase("Oculus") || Build.MANUFACTURER.equalsIgnoreCase("Meta");
-              }
-
-              // Pick the earphone mic if there is one. Returns its name for the screen.
-              String useEarphones(MediaRecorder r) {
-                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-                  if (isQuest()) {
-                      return "QUEST MIC";
-                  }
-                  for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-                      int type = d.getType();
-                      if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
-                          r.setPreferredDevice(d);
-                          return "EARPHONE MIC";
-                      }
-                  }
-                  if (Build.VERSION.SDK_INT >= 31) {
-                      for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
-                          int type = d.getType();
-                          if ((type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                                  && am.setCommunicationDevice(d)) return "BLUETOOTH MIC";
-                      }
-                  }
-                  return "DEVICE MIC";
-              }
-
-              void releaseEarphones() {
-                  if (Build.VERSION.SDK_INT >= 31) ((AudioManager) getSystemService(AUDIO_SERVICE)).clearCommunicationDevice();
-              }
+              boolean starting;
+              String micName = "";
 
               @JavascriptInterface public void mic() {
                   runOnUiThread(() -> {
-                      try {
-                          File file = new File(getCacheDir(), "speech.m4a");
-                          if (recorder == null) {
-                              turn++;
-                              recorder = new MediaRecorder();
-                              recorder.setAudioSource(isQuest() ? MediaRecorder.AudioSource.MIC
-                                      : MediaRecorder.AudioSource.VOICE_COMMUNICATION);
-                              recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-                              recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-                              recorder.setOutputFile(file.getPath());
-                              String micName = useEarphones(recorder);
-                              recorder.prepare();
-                              recorder.start();
-                              js("listening", micName);
-                          } else {
-                              recorder.stop();
-                              recorder.release();
-                              recorder = null;
-                              releaseEarphones();
-                              js("listening", "");
-                              new Thread(() -> transcribe(file)).start();
+                      if (starting) return;
+                      if (recorder != null) { stopMic(); return; }
+                      turn++;
+                      if (backup != null) backup.stop();
+                      AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                      AudioDeviceInfo wired = null, wireless = null;
+                      if (!isQuest()) {
+                          for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                              int type = d.getType();
+                              if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_USB_HEADSET) wired = d;
                           }
-                      } catch (Exception e) {
-                          if (recorder != null) recorder.release();
-                          recorder = null;
-                          releaseEarphones();
-                          js("listening", "");
-                          js("jarvis", "Microphone problem, sir. Check the app's microphone permission.");
+                          if (wired == null && Build.VERSION.SDK_INT >= 31) {
+                              for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                                  int type = d.getType();
+                                  if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET) wireless = d;
+                              }
+                          }
+                      }
+                      if (wireless != null) {
+                          // Bluetooth needs call mode and a moment to connect, or it records silence
+                          am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                          am.setCommunicationDevice(wireless);
+                          micName = "BLUETOOTH MIC";
+                          starting = true;
+                          js("listening", "CONNECTING");
+                          web.postDelayed(() -> { starting = false; record(null, MediaRecorder.AudioSource.VOICE_COMMUNICATION); }, 2000);
+                      } else {
+                          micName = isQuest() ? "QUEST MIC" : wired != null ? "EARPHONE MIC" : "PHONE MIC";
+                          record(wired, MediaRecorder.AudioSource.MIC);
                       }
                   });
+              }
+
+              void record(AudioDeviceInfo device, int source) {
+                  try {
+                      recorder = new MediaRecorder();
+                      recorder.setAudioSource(source);
+                      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                      recorder.setOutputFile(new File(getCacheDir(), "speech.m4a").getPath());
+                      if (device != null) recorder.setPreferredDevice(device);
+                      recorder.prepare();
+                      recorder.start();
+                      recorder.getMaxAmplitude();
+                      js("listening", micName);
+                  } catch (Exception e) {
+                      endMic();
+                      js("jarvis", "Microphone problem, sir. Check the app's microphone permission.");
+                  }
+              }
+
+              void stopMic() {
+                  try {
+                      int loudest = recorder.getMaxAmplitude();
+                      recorder.stop();
+                      endMic();
+                      if (loudest < 500) {
+                          js("jarvis", "I only heard silence from the " + micName.toLowerCase() + ", sir.");
+                          return;
+                      }
+                      new Thread(() -> transcribe(new File(getCacheDir(), "speech.m4a"))).start();
+                  } catch (Exception e) {
+                      endMic();
+                  }
+              }
+
+              void endMic() {
+                  if (recorder != null) recorder.release();
+                  recorder = null;
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice();
+                  am.setMode(AudioManager.MODE_NORMAL);
+                  js("listening", "");
+              }
+
+              boolean isQuest() {
+                  return Build.MANUFACTURER.equalsIgnoreCase("Oculus") || Build.MANUFACTURER.equalsIgnoreCase("Meta");
               }
 
               void js(String function, String value) {
@@ -289,6 +314,10 @@ jobs:
               }
 
               void speak(String text, int mine) {
+                  if (voiceReady && !isQuest()) {  // the phone's own voice: free and instant
+                      backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
+                      return;
+                  }
                   try {
                       for (int at = 0; at < text.length() && mine == turn; ) {
                           int end = Math.min(at + 190, text.length());
@@ -352,7 +381,7 @@ jobs:
           function add(text,who){const p=document.createElement('p');p.className=who||'';p.textContent=text;$('log').appendChild(p);$('log').scrollTop=1e9}
           function you(t){add(t,'you')}
           function jarvis(t){add(t)}
-          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?on+' - TAP TO SEND':'TAP TO TALK'}
+          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?on==='CONNECTING'?'CONNECTING MIC...':on+' - TAP TO SEND':'TAP TO TALK'}
           function saveKey(){const k=$('key').value.trim();if(!k)return;app.setKey(k);$('key').value='';$('keyrow').style.display='none';add('Key saved, sir.')}
           if(app.hasKey())$('keyrow').style.display='none';
           document.querySelector('form').onsubmit=e=>{e.preventDefault();const t=$('q').value.trim();if(!t)return;$('q').value='';you(t);app.send(t)};

@@ -95,6 +95,7 @@ jobs:
                   backup = new TextToSpeech(this, status -> {
                       if (status != TextToSpeech.SUCCESS) return;
                       backup.setLanguage(java.util.Locale.UK);
+                      pickVoice(0);
                       voiceReady = true;
                       if (!isQuest()) backup.speak("Online, sir.", TextToSpeech.QUEUE_FLUSH, null, "hello");
                   });
@@ -120,6 +121,7 @@ jobs:
 
               @JavascriptInterface public void hush() {
                   turn++;
+                  quietUntil = 0;
                   if (backup != null) backup.stop();
               }
 
@@ -127,7 +129,8 @@ jobs:
               volatile boolean hands, voicing;
               volatile long talkUntil, quietUntil;
               final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
-              boolean heard, inTalk;
+              boolean heard, inTalk, stopOnly;
+              volatile boolean checking;
               long began, lastLoud;
               int floor = 400, clips;
               File clip;
@@ -185,48 +188,64 @@ jobs:
                   return null;
               }
 
-              // Records until you pause, then sends that clip. Never records while he is talking.
+              void listen(boolean forStop, long now) throws IOException {
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  stopOnly = forStop;
+                  clip = new File(getCacheDir(), "clip" + (clips++ % 4) + ".m4a");
+                  recorder = new MediaRecorder();
+                  // the call source cancels some of his own voice while listening for "stop"
+                  recorder.setAudioSource(forStop || am.getMode() == AudioManager.MODE_IN_COMMUNICATION
+                          ? MediaRecorder.AudioSource.VOICE_COMMUNICATION : MediaRecorder.AudioSource.MIC);
+                  recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                  recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                  recorder.setOutputFile(clip.getPath());
+                  AudioDeviceInfo wired = headset(am, false);
+                  if (wired != null) recorder.setPreferredDevice(wired);
+                  recorder.prepare();
+                  recorder.start();
+                  recorder.getMaxAmplitude();
+                  heard = false;
+                  began = now;
+                  inTalk = now < talkUntil;
+              }
+
+              void drop() {
+                  if (recorder != null) recorder.release();
+                  recorder = null;
+              }
+
+              // Records until you pause. While he talks, it only listens for "Jarvis, stop".
               void tick() {
                   if (!hands) return;
                   long now = System.currentTimeMillis();
                   boolean talking = voicing || now < quietUntil || (backup != null && backup.isSpeaking());
+                  boolean thinking = !talking && pending.get() > 0;
                   try {
-                      if (talking || pending.get() > 0) {
-                          if (recorder != null) { recorder.release(); recorder = null; js("listening", ""); }
-                          if (talking && talkUntil > 0) talkUntil = now + 25000;
+                      if (talking && talkUntil > 0) talkUntil = now + 25000;
+                      if (recorder != null && (thinking || stopOnly != talking)) drop();
+                      if (thinking) {
+                          js("listening", "");
                       } else if (recorder == null) {
-                          AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-                          clip = new File(getCacheDir(), "clip" + (clips++ % 3) + ".m4a");
-                          recorder = new MediaRecorder();
-                          recorder.setAudioSource(am.getMode() == AudioManager.MODE_IN_COMMUNICATION
-                                  ? MediaRecorder.AudioSource.VOICE_COMMUNICATION : MediaRecorder.AudioSource.MIC);
-                          recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-                          recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-                          recorder.setOutputFile(clip.getPath());
-                          AudioDeviceInfo wired = headset(am, false);
-                          if (wired != null) recorder.setPreferredDevice(wired);
-                          recorder.prepare();
-                          recorder.start();
-                          recorder.getMaxAmplitude();
-                          heard = false;
-                          began = now;
-                          inTalk = now < talkUntil;
-                          js("listening", inTalk ? "IN CONVERSATION" : "SAY JARVIS");
+                          listen(talking, now);
+                          js("listening", talking ? "SAY JARVIS, STOP" : inTalk ? "IN CONVERSATION" : "SAY JARVIS");
                       } else {
                           int level = recorder.getMaxAmplitude();
                           if (level > Math.max(1200, floor * 3)) { heard = true; lastLoud = now; }
                           else if (!heard) floor = (floor * 9 + level) / 10;
-                          if (heard && (now - lastLoud > 1200 || now - began > 15000)) {
+                          if (heard && (now - lastLoud > (stopOnly ? 500 : 1200) || now - began > (stopOnly ? 3000 : 15000))) {
                               recorder.stop();
-                              recorder.release();
-                              recorder = null;
-                              pending.incrementAndGet();
+                              drop();
                               final File done = clip;
                               final boolean chatting = inTalk;
-                              new Thread(() -> { try { handsHeard(done, chatting); } finally { pending.decrementAndGet(); } }).start();
+                              if (!stopOnly) {
+                                  pending.incrementAndGet();
+                                  new Thread(() -> { try { handsHeard(done, chatting); } finally { pending.decrementAndGet(); } }).start();
+                              } else if (!checking) {
+                                  checking = true;
+                                  new Thread(() -> { heardWhileTalking(done); checking = false; }).start();
+                              }
                           } else if (!heard && now - began > 8000) {
-                              recorder.release();
-                              recorder = null;
+                              drop();
                           }
                       }
                   } catch (Exception e) {
@@ -235,6 +254,15 @@ jobs:
                       return;
                   }
                   web.postDelayed(ticker, 100);
+              }
+
+              void heardWhileTalking(File file) {
+                  try {
+                      String low = words(file).toLowerCase().replaceAll("[^a-z ]", " ");
+                      if (low.matches(".*\\bjarvis +stop\\b.*") || low.matches(".*\\bstop +jarvis\\b.*")) hush();
+                  } catch (Exception e) {
+                      // he just carries on talking
+                  }
               }
 
               void handsHeard(File file, boolean chatting) {
@@ -251,6 +279,7 @@ jobs:
                           return;
                       }
                       talkUntil = System.currentTimeMillis() + 25000;
+                      if (rest.replaceAll("[^A-Za-z]", "").equalsIgnoreCase("stop")) { hush(); return; }
                       js("you", text);
                       if (rest.replaceAll("[^A-Za-z]", "").isEmpty()) reply("Yes, sir?");
                       else answer(rest);
@@ -479,6 +508,37 @@ jobs:
                   }
               }
 
+              void pickVoice(int step) {
+                  backup.setPitch(0.85f);
+                  backup.setSpeechRate(1.05f);
+                  java.util.List<android.speech.tts.Voice> british = new java.util.ArrayList<>();
+                  if (backup.getVoices() != null) {
+                      for (android.speech.tts.Voice v : backup.getVoices()) {
+                          if ("GB".equals(v.getLocale().getCountry()) && v.getName().startsWith("en")
+                                  && !v.isNetworkConnectionRequired()) british.add(v);
+                      }
+                  }
+                  if (british.isEmpty()) return;
+                  java.util.Collections.sort(british, (a, b) -> a.getName().compareTo(b.getName()));
+                  int at = -1, male = 0;
+                  String saved = getSharedPreferences("j", MODE_PRIVATE).getString("voice", "");
+                  for (int i = 0; i < british.size(); i++) {
+                      String name = british.get(i).getName();
+                      if (name.equals(saved)) at = i;
+                      if (name.contains("rjs") || name.contains("gbb") || name.contains("gbd")) male = i;
+                  }
+                  at = ((at < 0 ? male : at) + step) % british.size();
+                  backup.setVoice(british.get(at));
+                  getSharedPreferences("j", MODE_PRIVATE).edit().putString("voice", british.get(at).getName()).apply();
+                  if (step > 0) js("jarvis", "Voice " + (at + 1) + " of " + british.size() + ", sir.");
+              }
+
+              @JavascriptInterface public void nextVoice() {
+                  if (isQuest() || !voiceReady) { js("jarvis", "Only one voice is available here, sir."); return; }
+                  pickVoice(1);
+                  backup.speak("Good evening, sir. How may I be of service?", TextToSpeech.QUEUE_FLUSH, null, "v");
+              }
+
               void speak(String text, int mine) {
                   if (voiceReady && !isQuest()) {  // the phone's own voice: free and instant
                       backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
@@ -508,7 +568,6 @@ jobs:
                       if (mine != turn) return;
                       if (!warned) js("jarvis", "Groq voice failed (" + e.getMessage() + "). Using your phone's voice, sir.");
                       warned = true;
-                      backup.setLanguage(java.util.Locale.UK);
                       backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
                   } finally {
                       voicing = false;
@@ -540,6 +599,7 @@ jobs:
           <div id="state">TAP TO TALK</div>
           <button id="hands" onclick="app.handsFree()">HANDS-FREE: OFF</button>
           <button onclick="app.hush()">STOP VOICE</button>
+          <button onclick="app.nextVoice()">CHANGE VOICE</button>
           </section>
           <main>
           <div id="log"></div>

@@ -11,6 +11,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: jarvis-signing-key
       - name: Write the app files
         run: |
           mkdir -p app/src/main/java/com/me/jarvis app/src/main/assets
@@ -120,11 +124,166 @@ jobs:
               }
 
               boolean starting;
+              volatile boolean hands, voicing;
+              volatile long talkUntil, quietUntil;
+              final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
+              boolean heard, inTalk;
+              long began, lastLoud;
+              int floor = 400, clips;
+              File clip;
+              final Runnable ticker = this::tick;
+
+              @JavascriptInterface public void handsFree() {
+                  runOnUiThread(() -> {
+                      boolean on = !hands;
+                      getSharedPreferences("j", MODE_PRIVATE).edit().putBoolean("hands", on).apply();
+                      if (on) startHands(); else stopHands();
+                  });
+              }
+
+              void startHands() {
+                  if (hands || starting || recorder != null || !hasKey()
+                          || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      js("handsState", hands ? "on" : "");
+                      if (!hands) js("jarvis", "Save your key and allow the microphone first, sir.");
+                      return;
+                  }
+                  hands = true;
+                  web.setKeepScreenOn(true);
+                  js("handsState", "on");
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  AudioDeviceInfo bluetooth = headset(am, true);
+                  if (bluetooth != null) {  // connect once and stay connected
+                      am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      am.setCommunicationDevice(bluetooth);
+                      js("listening", "CONNECTING");
+                  }
+                  web.postDelayed(ticker, bluetooth != null ? 2000 : 100);
+              }
+
+              void stopHands() {
+                  hands = false;
+                  web.removeCallbacks(ticker);
+                  web.setKeepScreenOn(false);
+                  endMic();
+                  js("handsState", "");
+              }
+
+              AudioDeviceInfo headset(AudioManager am, boolean wireless) {
+                  if (isQuest()) return null;
+                  AudioDeviceInfo wired = null;
+                  for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                      int type = d.getType();
+                      if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_USB_HEADSET) wired = d;
+                  }
+                  if (!wireless) return wired;
+                  if (wired != null || Build.VERSION.SDK_INT < 31) return null;
+                  for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                      int type = d.getType();
+                      if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET) return d;
+                  }
+                  return null;
+              }
+
+              // Records until you pause, then sends that clip. Never records while he is talking.
+              void tick() {
+                  if (!hands) return;
+                  long now = System.currentTimeMillis();
+                  boolean talking = voicing || now < quietUntil || (backup != null && backup.isSpeaking());
+                  try {
+                      if (talking || pending.get() > 0) {
+                          if (recorder != null) { recorder.release(); recorder = null; js("listening", ""); }
+                          if (talking && talkUntil > 0) talkUntil = now + 25000;
+                      } else if (recorder == null) {
+                          AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                          clip = new File(getCacheDir(), "clip" + (clips++ % 3) + ".m4a");
+                          recorder = new MediaRecorder();
+                          recorder.setAudioSource(am.getMode() == AudioManager.MODE_IN_COMMUNICATION
+                                  ? MediaRecorder.AudioSource.VOICE_COMMUNICATION : MediaRecorder.AudioSource.MIC);
+                          recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                          recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                          recorder.setOutputFile(clip.getPath());
+                          AudioDeviceInfo wired = headset(am, false);
+                          if (wired != null) recorder.setPreferredDevice(wired);
+                          recorder.prepare();
+                          recorder.start();
+                          recorder.getMaxAmplitude();
+                          heard = false;
+                          began = now;
+                          inTalk = now < talkUntil;
+                          js("listening", inTalk ? "IN CONVERSATION" : "SAY JARVIS");
+                      } else {
+                          int level = recorder.getMaxAmplitude();
+                          if (level > Math.max(1200, floor * 3)) { heard = true; lastLoud = now; }
+                          else if (!heard) floor = (floor * 9 + level) / 10;
+                          if (heard && (now - lastLoud > 1200 || now - began > 15000)) {
+                              recorder.stop();
+                              recorder.release();
+                              recorder = null;
+                              pending.incrementAndGet();
+                              final File done = clip;
+                              final boolean chatting = inTalk;
+                              new Thread(() -> { try { handsHeard(done, chatting); } finally { pending.decrementAndGet(); } }).start();
+                          } else if (!heard && now - began > 8000) {
+                              recorder.release();
+                              recorder = null;
+                          }
+                      }
+                  } catch (Exception e) {
+                      stopHands();
+                      js("jarvis", "The microphone stopped, sir. Turn hands-free on again.");
+                      return;
+                  }
+                  web.postDelayed(ticker, 100);
+              }
+
+              void handsHeard(File file, boolean chatting) {
+                  try {
+                      String text = words(file);
+                      String low = text.toLowerCase().replaceAll("[^a-z ]", "").trim();
+                      boolean named = low.matches(".*\\bjarvis\\b.*");
+                      if (!named && !chatting) return;
+                      if (low.isEmpty() || low.equals("you") || low.equals("thank you") || low.equals("thanks for watching")) return;
+                      String rest = text.replaceAll("(?i)\\b(hey |ok )?jarvis\\b[,.!?]*", "").trim();
+                      if (low.matches("(.* )?(stop listening|goodbye|bye|thats all)( jarvis)?")) {
+                          talkUntil = 0;
+                          reply("Standing by, sir.");
+                          return;
+                      }
+                      talkUntil = System.currentTimeMillis() + 25000;
+                      js("you", text);
+                      if (rest.replaceAll("[^A-Za-z]", "").isEmpty()) reply("Yes, sir?");
+                      else answer(rest);
+                  } catch (Exception e) {
+                      runOnUiThread(this::stopHands);
+                      js("jarvis", "Hands-free stopped, sir. " + e.getMessage());
+                  }
+              }
+
+              void reply(String text) {
+                  js("jarvis", text);
+                  quietUntil = System.currentTimeMillis() + 1200;
+                  final int mine = ++turn;
+                  new Thread(() -> speak(text, mine)).start();
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  if (hands) stopHands();
+              }
+
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  if (getSharedPreferences("j", MODE_PRIVATE).getBoolean("hands", false)) web.postDelayed(this::startHands, 2500);
+              }
               String micName = "";
 
               @JavascriptInterface public void mic() {
                   runOnUiThread(() -> {
                       if (starting) return;
+                      if (hands) return;
                       if (recorder != null) { stopMic(); return; }
                       turn++;
                       if (backup != null) backup.stop();
@@ -228,7 +387,7 @@ jobs:
                   try (InputStream in = c.getInputStream()) { return read(in); }
               }
 
-              void transcribe(File file) {
+              String words(File file) throws Exception {
                   try (InputStream in = new FileInputStream(file)) {
                       String mark = "jarvis" + System.nanoTime();
                       ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -238,7 +397,13 @@ jobs:
                       body.write(read(in));
                       body.write(("\r\n--" + mark + "--\r\n").getBytes(StandardCharsets.UTF_8));
                       byte[] reply = groq("/audio/transcriptions", body.toByteArray(), "multipart/form-data; boundary=" + mark);
-                      String text = new JSONObject(new String(reply, StandardCharsets.UTF_8)).getString("text").trim();
+                      return new JSONObject(new String(reply, StandardCharsets.UTF_8)).getString("text").trim();
+                  }
+              }
+
+              void transcribe(File file) {
+                  try {
+                      String text = words(file);
                       if (text.isEmpty()) return;
                       js("you", text);
                       answer(text);
@@ -305,6 +470,7 @@ jobs:
                           history.put(new JSONObject().put("role", "assistant").put("content", reply));
                       }
                       js("jarvis", reply);
+                      quietUntil = System.currentTimeMillis() + 1200;
                       final String spoken = reply;
                       final int mine = ++turn;
                       new Thread(() -> speak(spoken, mine)).start();
@@ -318,6 +484,7 @@ jobs:
                       backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
                       return;
                   }
+                  voicing = true;
                   try {
                       for (int at = 0; at < text.length() && mine == turn; ) {
                           int end = Math.min(at + 190, text.length());
@@ -343,6 +510,8 @@ jobs:
                       warned = true;
                       backup.setLanguage(java.util.Locale.UK);
                       backup.speak(text, TextToSpeech.QUEUE_FLUSH, null, "j");
+                  } finally {
+                      voicing = false;
                   }
               }
           }
@@ -369,6 +538,7 @@ jobs:
           <section id="core">
           <svg viewBox="0 0 200 200" onclick="app.mic()"><circle cx="100" cy="100" r="94" stroke-width="5" stroke-dasharray="90 30 20 30"/><circle class="b" cx="100" cy="100" r="76" stroke-width="7" stroke-dasharray="3 7"/><circle cx="100" cy="100" r="58" stroke-width="2" stroke-dasharray="120 50"/><circle class="b" cx="100" cy="100" r="30" stroke-width="30" opacity=".5"/></svg>
           <div id="state">TAP TO TALK</div>
+          <button id="hands" onclick="app.handsFree()">HANDS-FREE: OFF</button>
           <button onclick="app.hush()">STOP VOICE</button>
           </section>
           <main>
@@ -381,7 +551,9 @@ jobs:
           function add(text,who){const p=document.createElement('p');p.className=who||'';p.textContent=text;$('log').appendChild(p);$('log').scrollTop=1e9}
           function you(t){add(t,'you')}
           function jarvis(t){add(t)}
-          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?on==='CONNECTING'?'CONNECTING MIC...':on+' - TAP TO SEND':'TAP TO TALK'}
+          let handsOn=false;
+          function handsState(v){handsOn=!!v;$('hands').textContent='HANDS-FREE: '+(v?'ON':'OFF')}
+          function listening(on){document.body.className=on?'live':'';$('state').textContent=on?on==='CONNECTING'?'CONNECTING MIC...':handsOn?on:on+' - TAP TO SEND':'TAP TO TALK'}
           function saveKey(){const k=$('key').value.trim();if(!k)return;app.setKey(k);$('key').value='';$('keyrow').style.display='none';add('Key saved, sir.')}
           if(app.hasKey())$('keyrow').style.display='none';
           document.querySelector('form').onsubmit=e=>{e.preventDefault();const t=$('q').value.trim();if(!t)return;$('q').value='';you(t);app.send(t)};
